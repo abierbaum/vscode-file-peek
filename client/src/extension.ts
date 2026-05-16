@@ -80,9 +80,9 @@ export function activate(context: ExtensionContext): void {
     "peekFromLanguages"
   ) as Array<string>;
   const peekToInclude = SUPPORTED_EXTENSIONS.map((l) => `**/*.${l}`);
-  const peekToExclude: Array<string> = config.get("peekToExclude") as Array<
-    string
-  >;
+  const peekToExclude: Array<string> = config.get(
+    "peekToExclude"
+  ) as Array<string>;
 
   function didOpenTextDocument(document: TextDocument): void {
     try {
@@ -173,10 +173,34 @@ export function activate(context: ExtensionContext): void {
         Workspace.findFiles(
           `{${(peekToInclude || []).join(",")}}`,
           `{${(peekToExclude || []).join(",")}}`
-        ).then((file_searches) => {
-          const potentialFiles: Uri[] = file_searches.filter(
-            (uri: Uri) => uri.scheme === "file"
-          );
+        ).then(async (file_searches) => {
+          // Read stylesheet contents on the client side using the VSCode fs
+          // API so the language server doesn't need a node `fs` dependency.
+          // This also makes the extension compatible with virtual workspaces
+          // and the web build.
+          type Stylesheet = { uri: string; languageId: string; text: string };
+          const stylesheets: Stylesheet[] = (
+            await Promise.all(
+              file_searches.map(async (u): Promise<Stylesheet | null> => {
+                try {
+                  const bytes = await Workspace.fs.readFile(u);
+                  return {
+                    uri: u.toString(),
+                    languageId: u.path.split(".").pop() || "",
+                    text: Buffer.from(bytes).toString("utf8"),
+                  };
+                } catch (err) {
+                  reporter.sendTelemetryErrorEvent("readStylesheet", {
+                    context: "client",
+                    method: "readStylesheet",
+                    uri: u.toString(),
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  return null;
+                }
+              })
+            )
+          ).filter((s): s is Stylesheet => s !== null);
 
           const debugOptions = {
             execArgv: ["--nolazy", `--inspect=${6011 + clients.size}`],
@@ -196,12 +220,7 @@ export function activate(context: ExtensionContext): void {
               configurationSection: "cssPeek",
             },
             initializationOptions: {
-              stylesheets: potentialFiles.map((u) => ({
-                uri: u.toString(),
-                // TODO: don't rely on fsPath in a virtual workspace
-                // https://github.com/microsoft/vscode/wiki/Virtual-Workspaces
-                fsPath: u.fsPath,
-              })),
+              stylesheets,
               peekFromLanguages,
             },
             workspaceFolder: folder,
