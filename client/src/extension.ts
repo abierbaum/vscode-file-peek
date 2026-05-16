@@ -26,6 +26,12 @@ let reporter: TelemetryReporter = null;
 
 let defaultClient: LanguageClient;
 const clients: Map<string, LanguageClient> = new Map();
+// Folders whose client creation is in flight via `findFiles` but not yet in
+// `clients`. Without this guard, every `didOpenTextDocument` between the
+// `findFiles` call and its `.then()` passes `!clients.has(...)` and spawns
+// another server — opening many supported docs at activation produced one
+// `server.js` process per document for the same folder (#154).
+const pendingClientFolders: Set<string> = new Set();
 
 let _sortedWorkspaceFolders: string[] | undefined;
 function sortedWorkspaceFolders(): string[] {
@@ -169,54 +175,68 @@ export function activate(context: ExtensionContext): void {
       folder = getOuterMostWorkspaceFolder(folder);
       telemetryData.workspaceFolder = folder;
 
-      if (!clients.has(folder.uri.toString())) {
+      const folderKey = folder.uri.toString();
+      if (!clients.has(folderKey) && !pendingClientFolders.has(folderKey)) {
+        pendingClientFolders.add(folderKey);
         Workspace.findFiles(
           `{${(peekToInclude || []).join(",")}}`,
           `{${(peekToExclude || []).join(",")}}`
-        ).then((file_searches) => {
-          const potentialFiles: Uri[] = file_searches.filter(
-            (uri: Uri) => uri.scheme === "file"
-          );
+        ).then(
+          (file_searches) => {
+            // The folder may have been removed from the workspace while
+            // `findFiles` was in flight. Don't spawn a stranded server.
+            if (!pendingClientFolders.has(folderKey)) {
+              return;
+            }
+            const potentialFiles: Uri[] = file_searches.filter(
+              (uri: Uri) => uri.scheme === "file"
+            );
 
-          const debugOptions = {
-            execArgv: ["--nolazy", `--inspect=${6011 + clients.size}`],
-          };
-          const serverOptions = {
-            run: { module, transport: TransportKind.ipc },
-            debug: {
-              module,
-              transport: TransportKind.ipc,
-              options: debugOptions,
-            },
-          };
-          const clientOptions: LanguageClientOptions = {
-            documentSelector,
-            diagnosticCollectionName: "css-peek",
-            synchronize: {
-              configurationSection: "cssPeek",
-            },
-            initializationOptions: {
-              stylesheets: potentialFiles.map((u) => ({
-                uri: u.toString(),
-                // TODO: don't rely on fsPath in a virtual workspace
-                // https://github.com/microsoft/vscode/wiki/Virtual-Workspaces
-                fsPath: u.fsPath,
-              })),
-              peekFromLanguages,
-            },
-            workspaceFolder: folder,
-            outputChannel,
-          };
-          const client = new LanguageClient(
-            "css-peek",
-            "CSS Peek",
-            serverOptions,
-            clientOptions
-          );
-          client.registerProposedFeatures();
-          client.start();
-          clients.set(folder.uri.toString(), client);
-        });
+            const debugOptions = {
+              execArgv: ["--nolazy", `--inspect=${6011 + clients.size}`],
+            };
+            const serverOptions = {
+              run: { module, transport: TransportKind.ipc },
+              debug: {
+                module,
+                transport: TransportKind.ipc,
+                options: debugOptions,
+              },
+            };
+            const clientOptions: LanguageClientOptions = {
+              documentSelector,
+              diagnosticCollectionName: "css-peek",
+              synchronize: {
+                configurationSection: "cssPeek",
+              },
+              initializationOptions: {
+                stylesheets: potentialFiles.map((u) => ({
+                  uri: u.toString(),
+                  // TODO: don't rely on fsPath in a virtual workspace
+                  // https://github.com/microsoft/vscode/wiki/Virtual-Workspaces
+                  fsPath: u.fsPath,
+                })),
+                peekFromLanguages,
+              },
+              workspaceFolder: folder,
+              outputChannel,
+            };
+            const client = new LanguageClient(
+              "css-peek",
+              "CSS Peek",
+              serverOptions,
+              clientOptions
+            );
+            client.registerProposedFeatures();
+            client.start();
+            clients.set(folderKey, client);
+            pendingClientFolders.delete(folderKey);
+          },
+          (err) => {
+            pendingClientFolders.delete(folderKey);
+            throw err;
+          }
+        );
       }
       reporter.sendTelemetryEvent("Document Opened", telemetryData);
     } catch (e) {
@@ -231,7 +251,11 @@ export function activate(context: ExtensionContext): void {
   Workspace.textDocuments.forEach(didOpenTextDocument);
   Workspace.onDidChangeWorkspaceFolders((event) => {
     for (const folder of event.removed) {
-      const client = clients.get(folder.uri.toString());
+      const folderKey = folder.uri.toString();
+      // Cancel any in-flight client creation for this folder so we don't
+      // spawn a server for a workspace that no longer exists.
+      pendingClientFolders.delete(folderKey);
+      const client = clients.get(folderKey);
       if (client) {
         reporter.sendTelemetryEvent("Workspace Folder Closed", {
           context: "client",
@@ -243,7 +267,7 @@ export function activate(context: ExtensionContext): void {
           uriScheme: folder.uri.scheme,
         });
 
-        clients.delete(folder.uri.toString());
+        clients.delete(folderKey);
         client.stop();
       }
     }
